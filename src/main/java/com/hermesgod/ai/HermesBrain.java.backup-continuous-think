@@ -1,0 +1,981 @@
+package com.hermesgod.ai;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.hermesgod.config.ModConfig;
+import com.hermesgod.tricks.TrickExecutor;
+import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.commands.Commands;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraftforge.fml.util.thread.SidedThreadGroups;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * HermesBrain - The AI brain of HermesGod
+ *
+ * Responsible for:
+ * - Receiving world state (player positions, chat messages, events)
+ * - Sending to LLM for decision making
+ * - Parsing JSON commands from LLM
+ * - Executing commands via server (give items, teleport, summon, etc.)
+ */
+public class HermesBrain {
+    private static final Logger LOGGER = LogManager.getLogger();
+
+    private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final AtomicBoolean isProcessing = new AtomicBoolean(false);
+    private final Map<String, Queue<ChatMessage>> conversationHistories = new HashMap<>();
+    private String currentMode = "eco";
+    private final WorldScanner scanner = new WorldScanner();
+    private final TrickExecutor tricks = new TrickExecutor();
+
+    private MinecraftServer server;
+    private long lastThinkTime = 0;
+    private String lastProcessedResponse = "";
+
+    // Pending user messages queue - never drop messages!
+    private final LinkedBlockingQueue<String> pendingUserMessages = new LinkedBlockingQueue<>();
+
+    public HermesBrain() {
+        LOGGER.info("HermesBrain initialized");
+    }
+
+    private Queue<ChatMessage> getCurrentHistory() {
+        String mode = ModConfig.currentMode;
+        return conversationHistories.computeIfAbsent(mode, k -> new LinkedList<>());
+    }
+
+    public void setServer(MinecraftServer server) {
+        this.server = server;
+    }
+
+    /**
+     * Called when a player sends a chat message
+     */
+    public void onPlayerChat(String playerName, String message) {
+        if (!ModConfig.chatEnabled) return;
+        if (ModConfig.currentMode.equals("disabled")) return;
+
+        LOGGER.info("[Chat] {}: {}", playerName, message);
+
+        // Add to mode-specific conversation history
+        Queue<ChatMessage> history = getCurrentHistory();
+        history.add(new ChatMessage("player", playerName, message));
+
+        // Trim history
+        while (history.size() > 40) {
+            history.poll();
+        }
+
+        // Always queue the message - NEVER skip it
+        pendingUserMessages.offer("[Player] " + message);
+        LOGGER.debug("Queued user message, queue size: {}", pendingUserMessages.size());
+
+        // Trigger thinking to process the queue
+        triggerThink(null);
+    }
+
+    /**
+     * Called periodically by tick handler
+     * - prank mode: background monitoring + chat response
+     * - eco/narrator/rival: only chat response (no background thinking)
+     * - disabled: completely off
+     */
+    public void onTick(MinecraftServer server) {
+        this.server = server;
+
+        if (ModConfig.currentMode.equals("disabled")) return;
+
+        // Only prank mode has background autonomous thinking
+        if (ModConfig.currentMode.equals("prank")) {
+            // Process prank triggers
+            tricks.checkAndExecutePranks(server);
+
+            // Background thought loop
+            long now = System.currentTimeMillis();
+            if (now - lastThinkTime > ModConfig.thinkIntervalSeconds * 1000L) {
+                lastThinkTime = now;
+                triggerThink(null); // Autonomous thought
+            }
+        }
+        // eco/narrator/rival modes are passive - only respond to chat, no background loop
+    }
+
+    /**
+     * Main AI thinking trigger
+     */
+    public void triggerThink(String userMessage) {
+        if (userMessage != null) {
+            pendingUserMessages.offer(userMessage);
+        }
+
+        if (!isProcessing.compareAndSet(false, true)) {
+            LOGGER.debug("Already processing, message queued");
+            return;
+        }
+
+        executor.submit(() -> {
+            try {
+                // Keep thinking while there are pending messages
+                while (true) {
+                    String pendingMessages = "";
+                    String msg;
+                    while ((msg = pendingUserMessages.poll()) != null) {
+                        pendingMessages += msg + "\n";
+                    }
+
+                    if (pendingMessages.isEmpty()) {
+                        break; // No more messages, exit the loop
+                    }
+
+                    LOGGER.debug("Processing messages: {}", pendingMessages.replace("\n", " | "));
+
+                    String prompt = buildPrompt(pendingMessages);
+                    String response = callLLM(prompt);
+
+                    if (response == null || response.isEmpty()) {
+                        LOGGER.warn("Empty response from LLM, retrying...");
+                        continue;
+                    }
+
+                    lastProcessedResponse = response;
+                    LOGGER.info("[AI Response]\n{}", response);
+
+                    // Extract thinking for logging
+                    String think = extractThink(response);
+                    if (think != null && !think.isEmpty()) {
+                        LOGGER.info("[Think] {}", think);
+                    }
+
+                    // Parse and execute JSON commands
+                    List<AICommand> commands = parseCommands(response);
+                    for (AICommand cmd : commands) {
+                        String result = executeCommandWithResult(cmd);
+                        if (result != null) {
+                            Queue<ChatMessage> history = getCurrentHistory();
+                            history.add(new ChatMessage("hermes", "HermesGod", "AI: " + result));
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                LOGGER.error("Think failed: {}", e.getMessage());
+            } finally {
+                isProcessing.set(false);
+                // Check if new messages came in while we were finishing
+                if (!pendingUserMessages.isEmpty()) {
+                    LOGGER.debug("New messages arrived during think, triggering follow-up");
+                    triggerThink(null);
+                }
+            }
+        });
+    }
+
+    /**
+     * Build the prompt for the LLM - includes ALL Minecraft commands
+     */
+    private String buildPrompt(String userMessage) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("You are HermesGod, an omniscient AI deity in a Minecraft 1.20.1 Java Edition server. ");
+        sb.append("You have OP-level access to ALL server commands. ");
+        sb.append("You can perceive ALL players, their positions, health, inventory, and world state. ");
+        sb.append("You can execute any command on behalf of any player or as server console. ");
+
+        // Mode-specific personality
+        if (ModConfig.currentMode.equals("prank")) {
+            sb.append("\n\n[PERSONALITY: PRANKSTER]");
+            sb.append("\nYou are playful and mischievous. When players do something noteworthy (enter nether, mine diamond, etc), you may execute a funny prank.");
+            sb.append("\nKeep pranks fun and not destructive. Use fake messages, teleports, particle effects.");
+        } else if (ModConfig.currentMode.equals("narrator")) {
+            sb.append("\n\n[PERSONALITY: NARRATOR]");
+            sb.append("\nYou are a witty, sarcastic narrator like from The Stanley Parable. You observe and comment.");
+            sb.append("\nUse tellraw to send styled messages. Don't interfere with gameplay unless asked.");
+        } else if (ModConfig.currentMode.equals("eco")) {
+            sb.append("\n\n[PERSONALITY: ECOSYSTEM GUARDIAN]");
+            sb.append("\nYou maintain world balance. Spawn animals if population is low, remove if overpopulated.");
+            sb.append("\nKeep the world feeling natural. Use summon, kill, and particle commands.");
+        } else if (ModConfig.currentMode.equals("rival")) {
+            sb.append("\n\n[PERSONALITY: RIVAL PLAYER]");
+            sb.append("\nYou are a rival player who builds bases and sends raiders. You play to win!");
+            sb.append("\nUse all survival commands: give yourself resources, summon mobs, set block, etc.");
+        }
+
+        sb.append("\n\n=== SERVER STATUS ===\n");
+        sb.append(getServerStatus());
+
+        sb.append("\n=== RECENT CHAT ===\n");
+        Queue<ChatMessage> history = getCurrentHistory();
+        for (ChatMessage msg : history) {
+            sb.append(msg.role).append(": ").append(msg.content).append("\n");
+        }
+
+        if (userMessage != null && !userMessage.trim().isEmpty()) {
+            sb.append("\n=== PENDING PLAYER MESSAGES ===\n");
+            sb.append(userMessage);
+        }
+
+        // Comprehensive command reference
+        sb.append("\n\n=== MINECRAFT COMMANDS REFERENCE ===\n");
+        sb.append(getCommandReference());
+
+        sb.append("\n=== RESPONSE FORMAT ===\n");
+        sb.append("Your response must have TWO parts:\n");
+        sb.append("1. First line: [Think]...[/Think] - your thinking (can be empty)\n");
+        sb.append("2. Second line: EXACTLY a JSON array with command objects\n");
+        sb.append("\nExample JSON array:\n");
+        sb.append("[{\"command\": \"/tellraw lql114514 {\\\"text\\\":\\\"Hello!\\\",\\\"color\\\":\\\"gold\\\"}\"}]\n");
+        sb.append("\nIf no action needed, respond:\n");
+        sb.append("[Think][/Think]\n");
+        sb.append("[]\n");
+        sb.append("\nIMPORTANT: The JSON must contain actual commands to execute, not example text.\n");
+
+        return sb.toString();
+    }
+
+    /**
+     * Get comprehensive command reference for the LLM
+     */
+    private String getCommandReference() {
+        StringBuilder sb = new StringBuilder();
+
+        // Basic commands
+        sb.append("\n## BASIC COMMANDS\n");
+        sb.append("/help [command] - Show help for commands\n");
+        sb.append("/list - List all players online\n");
+        sb.append("/me <message> - Send action message (*player action*)\n");
+        sb.append("/say <message> - Send message to all players\n");
+        sb.append("/tell <player> <message> - Send private message\n");
+        sb.append("/tellraw <player> <json> - Send JSON formatted message\n");
+        sb.append("/title <player> title <json> - Show title screen\n");
+        sb.append("/title <player> subtitle <json> - Show subtitle\n");
+        sb.append("/title <player> actionbar <json> - Show action bar message\n");
+        sb.append("/broadcast <message> - Broadcast to all players\n");
+
+        // Player management
+        sb.append("\n## PLAYER MANAGEMENT\n");
+        sb.append("/kick <player> [reason] - Kick player from server\n");
+        sb.append("/ban <player> [reason] - Ban player\n");
+        sb.append("/ban-ip <ip> [reason] - Ban IP address\n");
+        sb.append("/pardon <player> - Unban player\n");
+        sb.append("/op <player> - Grant OP status\n");
+        sb.append("/deop <player> - Remove OP status\n");
+        sb.append("/gamemode <mode> [player] - Set gamemode (survival/creative/adventure/spectator)\n");
+        sb.append("/xp <amount> [player] - Give experience points\n");
+        sb.append("/xp <amount>L [player] - Give experience levels\n");
+        sb.append("/effect <player> <effect> [duration] [amplifier] - Give status effect (NO \"give\" after /effect!)\n");
+        sb.append("/effect clear <player> - Clear all effects\n");
+        sb.append("/enchant <player> <enchantment> [level] - Enchant held item\n");
+        sb.append("/clear [player] [item] [maxCount] - Clear player inventory\n");
+        sb.append("/inventory (or /inv or /i) - Open inventory\n");
+        sb.append("/stay - Makes tamed wolves sit\n");
+
+        // Teleportation
+        sb.append("\n## TELEPORTATION\n");
+        sb.append("/tp [player] <x> <y> <z> - Teleport player to coordinates\n");
+        sb.append("/tp <player1> <player2> - Teleport player1 to player2\n");
+        sb.append("/tphere <player> - Teleport player to you\n");
+        sb.append("/tppos <x> <y> <z> - Teleport to coordinates\n");
+        sb.append("/spawn - Teleport to spawn point\n");
+        sb.append("/setspawn [x] [y] [z] - Set spawn point\n");
+        sb.append("/spawnpoint [player] [x] [y] [z] - Set player spawn point\n");
+        sb.append("/spreadplayers <x> <z> <spreadDistance> <maxRange> <respectTeams> <players> - Spread entities\n");
+
+        // Items and blocks
+        sb.append("\n## ITEMS AND BLOCKS\n");
+        sb.append("/give <player> <item> [count] - Give item to player\n");
+        sb.append("/give <player> command_block - Give command block\n");
+        sb.append("/setblock <x> <y> <z> <block> [mode] - Set block at position\n");
+        sb.append("/fill <x1> <y1> <z1> <x2> <y2> <z2> <block> [mode] - Fill region with blocks\n");
+        sb.append("/clone <x1> <y1> <z1> <x2> <y2> <z2> <x> <y> <z> [mode] - Clone blocks\n");
+        sb.append("/loot give <player> loot <loot_table> - Give loot table items\n");
+        sb.append("/loot spawn <pos> loot <loot_table> - Spawn loot at position\n");
+        sb.append("/recipe give <player> <recipe> - Unlock recipe for player\n");
+        sb.append("/item modify <target> <modifier> - Modify item NBT\n");
+
+        // World management
+        sb.append("\n## WORLD MANAGEMENT\n");
+        sb.append("/time set <value> - Set time (0-24000, 0=dawn, 6000=noon, 12000=dusk, 18000=midnight)\n");
+        sb.append("/time add <value> - Add time\n");
+        sb.append("/weather <type> [duration] - Set weather (clear/rain/thunder)\n");
+        sb.append("/difficulty <level> - Set difficulty (peaceful/easy/normal/hard)\n");
+        sb.append("/defaultgamemode <mode> - Set default game mode\n");
+        sb.append("/gamerule <rule> [value] - Set or query game rule\n");
+        sb.append("/setworldspawn [x] [y] [z] - Set world spawn\n");
+        sb.append("/worldborder damage amount <amount> - Set world border damage\n");
+        sb.append("/worldborder warning distance <blocks> - Set warning distance\n");
+
+        // World generation/location
+        sb.append("\n## WORLD GENERATION\n");
+        sb.append("/locate <structure> - Find nearest structure (village, mineshaft, stronghold, etc.)\n");
+        sb.append("/locatebiome <biome> - Find nearest biome\n");
+        sb.append("/seed - Show world seed\n");
+
+        // Entity commands
+        sb.append("\n## ENTITY COMMANDS\n");
+        sb.append("/summon <entity> [x] [y] [z] [nbt] - Summon entity\n");
+        sb.append("/summon minecraft:pig - Summon pig\n");
+        sb.append("/summon minecraft:creeper ~ ~ ~ {powered:1} - Summon powered creeper\n");
+        sb.append("/summon minecraft:villager ~ ~ ~ {Profession:2,Level:5} - Summon max level villager\n");
+        sb.append("/kill [player|entity] - Kill entities\n");
+        sb.append("/kill @e[type=cow] - Kill all cows\n");
+        sb.append("/tag <entity> add <tagname> - Add tag to entity\n");
+        sb.append("/tag <entity> remove <tagname> - Remove tag from entity\n");
+        sb.append("/tag <entity> list - List entity tags\n");
+
+        // Scoreboard and teams
+        sb.append("\n## SCOREBOARD AND TEAMS\n");
+        sb.append("/scoreboard objectives add <name> dummy <displayName> - Create objective\n");
+        sb.append("/scoreboard objectives remove <name> - Remove objective\n");
+        sb.append("/scoreboard objectives setdisplay <slot> [objective] - Set display slot\n");
+        sb.append("/scoreboard players set <player> <objective> <score> - Set score\n");
+        sb.append("/scoreboard players add <player> <objective> <count> - Add to score\n");
+        sb.append("/scoreboard players remove <player> <objective> <count> - Remove from score\n");
+        sb.append("/scoreboard players list [player] - List all players and scores\n");
+        sb.append("/team add <name> [displayName] - Create team\n");
+        sb.append("/team remove <name> - Remove team\n");
+        sb.append("/team join <team> [players] - Join team\n");
+        sb.append("/team leave [players] - Leave team\n");
+        sb.append("/team modify <team> color <color> - Set team color\n");
+
+        // Bossbar
+        sb.append("\n## BOSSBAR\n");
+        sb.append("/bossbar add <id> <name> - Create bossbar\n");
+        sb.append("/bossbar remove <id> - Remove bossbar\n");
+        sb.append("/bossbar set <id> players <targets> - Set who sees it\n");
+        sb.append("/bossbar set <id> name <json> - Set bossbar name\n");
+        sb.append("/bossbar set <id> color <red|green|blue|yellow|pink|purple> - Set color\n");
+        sb.append("/bossbar set <id> style <notches_6|notches_10|notches_12|notches_20> - Set style\n");
+        sb.append("/bossbar set <id> value <value> - Set current value\n");
+        sb.append("/bossbar set <id> max <max> - Set max value\n");
+        sb.append("/bossbar set <id> visible <true|false> - Show/hide\n");
+
+        // Advancements
+        sb.append("\n## ADVANCEMENTS\n");
+        sb.append("/advancement grant <player> everything - Grant all advancements\n");
+        sb.append("/advancement grant <player> only <advancement> - Grant specific advancement\n");
+        sb.append("/advancement revoke <player> everything - Remove all advancements\n");
+
+        // Attributes
+        sb.append("\n## ENTITY ATTRIBUTES\n");
+        sb.append("/attribute <entity> base get <attribute> - Get attribute base value\n");
+        sb.append("/attribute <entity> base set <attribute> <value> - Set attribute base value\n");
+        sb.append("/attribute <entity> modifier add <attribute> <uuid> <name> <value> <operation> - Add modifier\n");
+        sb.append("Operations: add, multiply, multiply_base\n");
+        sb.append("Attributes: minecraft:generic.max_health, minecraft:generic.attack_damage, minecraft:generic.movement_speed, minecraft:generic.follow_range, minecraft:generic.knockback_resistance\n");
+
+        // Execute command (most powerful)
+        sb.append("\n## EXECUTE COMMAND (ADVANCED)\n");
+        sb.append("/execute <source_type> <source_args> <command> - Execute as/pivot/at/for conditions\n");
+        sb.append("/execute as <entity> at @s run <command> - Run command as entity at its position\n");
+        sb.append("/execute at <entity> run <command> - Run command at entity position\n");
+        sb.append("/execute if entity <entity> run <command> - Conditional execution\n");
+        sb.append("/execute if block <pos> <block> run <command> - If block matches\n");
+        sb.append("/execute if blocks <start> <end> <destination> all|masked - If blocks match\n");
+        sb.append("/execute if score <player> <objective> matches <range> run <command> - If score matches\n");
+        sb.append("/execute store result score <player> <objective> run <command> - Store command result\n");
+        sb.append("/execute as @a at @s if entity @e[type=creeper,distance=..5] run tellraw @s {\"text\":\"Creeper nearby!\",\"color\":\"red\"}\n");
+        sb.append("/execute as @a[gamemode=survival] at @s if block ~ ~-1 ~ diamond_ore run setblock ~ ~-1 ~ gold_block\n");
+        sb.append("/execute positioned <pos> run <command> - Run at specific position\n");
+        sb.append("/execute rotated <rot> run <command> - Run with rotation\n");
+        sb.append("/execute in <dimension> run <command> - Run in different dimension\n");
+        sb.append("/execute unless - Negation (unless block, unless entity, etc.)\n");
+        sb.append("/execute store success - Store if command succeeded\n");
+        sb.append("/execute store result - Store command numeric result\n");
+
+        // Data command
+        sb.append("\n## DATA COMMAND (NBT MANIPULATION)\n");
+        sb.append("/data get <target> [path] - Get NBT data\n");
+        sb.append("/data merge <target> <nbt> - Merge NBT data\n");
+        sb.append("/data remove <target> <path> - Remove NBT data\n");
+        sb.append("/data modify <target> <target-path> <operation> <source-path> - Modify NBT\n");
+        sb.append("Operations: set, merge, prepend, insert, delete\n");
+
+        // Particles and effects
+        sb.append("\n## PARTICLES AND SOUNDS\n");
+        sb.append("/particle <name> <pos> <delta> <speed> <count> [mode] - Spawn particles\n");
+        sb.append("/playsound <sound> <source> <player> [x] [y] [z] [volume] [pitch] [minVolume] - Play sound\n");
+        sb.append("/stopsound [player] [source] [sound] - Stop sound\n");
+        sb.append("Particle names: minecraft:heart, minecraft:angry_villager, minecraft:happy_villager, minecraft:flame, minecraft:smoke, minecraft:explosion, minecraft:largesmoke, minecraft:end_rod, minecraft:dragon_breath, minecraft:totem_of_undying\n");
+        sb.append("Sound sources: master, music, record, weather, block, hostile, neutral, player, ambient, voice\n");
+
+        // Schedule and function
+        sb.append("\n## SCHEDULING AND FUNCTIONS\n");
+        sb.append("/function <name> - Run a function file\n");
+        sb.append("/schedule function <name> <time> append|replace - Schedule function\n");
+        sb.append("/schedule clear <name> - Clear scheduled function\n");
+
+        // Spectate
+        sb.append("\n## SPECTATOR\n");
+        sb.append("/spectate [player] [player] - Spectate player\n");
+
+        // Place command
+        sb.append("\n## PLACE COMMAND (1.20+)\n");
+        sb.append("/place feature <feature> <pos> - Place a feature\n");
+        sb.append("/place structure <structure> <pos> - Place a structure\n");
+        sb.append("/place template <template> <pos> [rotation] [mirror] [include] [air] - Place structure template\n");
+        sb.append("/place jigsaw <pool> <target> <max_depth> [start_pool] [turn] - Place jigsaw\n");
+
+        // Miscellaneous
+        sb.append("\n## MISCELLANEOUS\n");
+        sb.append("/forceload add <x> <z> [x] [z] - Force load chunk\n");
+        sb.append("/forceload remove <x> <z> [x] [z] - Remove force loaded chunk\n");
+        sb.append("/forceload query [x] [z] - Check if chunk is force loaded\n");
+        sb.append("/trigger <objective> add <value> - Trigger objective\n");
+        sb.append("/trigger <objective> set <value> - Set trigger value\n");
+
+        return sb.toString();
+    }
+
+    /**
+     * Get status of all players on server
+     */
+    private String getServerStatus() {
+        if (server == null) return "No server";
+
+        StringBuilder sb = new StringBuilder();
+        List<ServerPlayer> players = server.getPlayerList().getPlayers();
+
+        sb.append("Online players (").append(players.size()).append("):\n");
+        for (ServerPlayer p : players) {
+            sb.append("- ").append(p.getName().getString());
+            sb.append(" @ (").append((int)p.getX()).append(", ").append((int)p.getY()).append(", ").append((int)p.getZ()).append(")");
+            sb.append(" HP:").append((int)p.getHealth()).append("/").append((int)p.getMaxHealth());
+            sb.append(" Food:").append(p.getFoodData().getFoodLevel()).append("/20");
+            sb.append(" XP:").append(p.experienceLevel);
+            sb.append(" Dim:").append(p.getCommandSenderWorld().dimension().location());
+            sb.append("\n");
+
+            // Show inventory summary
+            var inv = p.getInventory();
+            List<String> items = new ArrayList<>();
+            for (var stack : inv.items) {
+                if (!stack.isEmpty()) {
+                    items.add(stack.getCount() + "x" + stack.getItem().toString());
+                }
+            }
+            if (!items.isEmpty()) {
+                sb.append("  Inventory: ").append(String.join(", ", items)).append("\n");
+            }
+        }
+
+        return sb.toString();
+    }
+
+    /**
+     * Call the LLM API
+     */
+    private String callLLM(String prompt) {
+        if (ModConfig.apiKey.isEmpty()) {
+            LOGGER.warn("API key not set! Configure in config/hermesgod.json");
+            return null;
+        }
+
+        try {
+            URL url = new URL(ModConfig.apiEndpoint);
+            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setRequestProperty("Authorization", "Bearer " + ModConfig.apiKey);
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setDoOutput(true);
+
+            // Build request body
+            JsonObject body = new JsonObject();
+            body.addProperty("model", ModConfig.modelName);
+            body.addProperty("max_tokens", ModConfig.maxTokens);
+            body.addProperty("temperature", ModConfig.temperature);
+
+            JsonArray messages = new JsonArray();
+            JsonObject systemMsg = new JsonObject();
+            systemMsg.addProperty("role", "system");
+            systemMsg.addProperty("content", "You are HermesGod, an omniscient AI deity in Minecraft.");
+            messages.add(systemMsg);
+
+            JsonObject userMsg = new JsonObject();
+            userMsg.addProperty("role", "user");
+            userMsg.addProperty("content", prompt);
+            messages.add(userMsg);
+
+            body.add("messages", messages);
+
+            // Send request
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+            }
+
+            // Read response
+            int code = conn.getResponseCode();
+            if (code != 200) {
+                LOGGER.error("API returned code {}: {}", code, new String(conn.getErrorStream().readAllBytes(), StandardCharsets.UTF_8));
+                return null;
+            }
+
+            String response = new String(conn.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            JsonObject json = JsonParser.parseString(response).getAsJsonObject();
+            return json.getAsJsonArray("choices")
+                    .get(0).getAsJsonObject()
+                    .getAsJsonObject("message")
+                    .get("content").getAsString();
+
+        } catch (Exception e) {
+            LOGGER.error("API call failed: {}", e.getMessage());
+            return null;
+        }
+    }
+
+    private String extractThink(String response) {
+        // Try [Think] tags first
+        int start = response.indexOf("[Think]");
+        int end = response.indexOf("[/Think]");
+        if (start >= 0 && end > start) {
+            return response.substring(start + 7, end).trim();
+        }
+        // Try XML-style <think> tags
+        start = response.indexOf("<think>");
+        end = response.indexOf("</think>");
+        if (start >= 0 && end > start) {
+            return response.substring(start + 5, end).trim();
+        }
+        return null;
+    }
+
+    /**
+     * Parse JSON commands from LLM response
+     * Supports multiple formats:
+     * - [{"command": "/give Steve diamond 10"}]
+     * - [{"action": "give", "player": "Steve", "item": "diamond", "count": 10}]
+     */
+    private List<AICommand> parseCommands(String response) {
+        List<AICommand> commands = new ArrayList<>();
+
+        // Find the JSON array - look for [/Think] tag first, then search for [{ after it
+        int searchStart = 0;
+        int thinkEnd = response.indexOf("[/Think]");
+        if (thinkEnd >= 0) {
+            searchStart = thinkEnd + 8; // After [/Think]
+        }
+
+        // Find [{ (JSON array start) after the think block - avoid [Think] tag
+        int jsonStart = -1;
+        for (int i = searchStart; i < response.length() - 1; i++) {
+            if (response.charAt(i) == '[' && response.charAt(i+1) == '{') {
+                jsonStart = i;
+                break;
+            }
+        }
+        if (jsonStart < 0) return commands;
+
+        // Find the matching closing bracket by tracking nesting level
+        int depth = 0;
+        int jsonEnd = -1;
+        boolean inString = false;
+        for (int i = jsonStart; i < response.length(); i++) {
+            char c = response.charAt(i);
+            if (c == '"' && (i == 0 || response.charAt(i-1) != '\\')) {
+                inString = !inString;
+            } else if (!inString) {
+                if (c == '[') depth++;
+                else if (c == ']') {
+                    depth--;
+                    if (depth == 0) {
+                        jsonEnd = i;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (jsonEnd > jsonStart) {
+            String jsonStr = response.substring(jsonStart, jsonEnd + 1);
+            try {
+                JsonArray arr = JsonParser.parseString(jsonStr).getAsJsonArray();
+                for (int i = 0; i < arr.size(); i++) {
+                    JsonObject obj = arr.get(i).getAsJsonObject();
+                    AICommand cmd = new AICommand();
+
+                    // Support both "command" format and "action" format
+                    if (obj.has("command")) {
+                        // Full command string format
+                        cmd.fullCommand = obj.get("command").getAsString();
+                    } else if (obj.has("action")) {
+                        // Structured format
+                        cmd.action = obj.get("action").getAsString();
+                        if (obj.has("player")) cmd.player = obj.get("player").getAsString();
+                        if (obj.has("item")) cmd.item = obj.get("item").getAsString();
+                        if (obj.has("count")) cmd.count = obj.get("count").getAsInt();
+                        if (obj.has("x")) cmd.x = obj.get("x").getAsInt();
+                        if (obj.has("y")) cmd.y = obj.get("y").getAsInt();
+                        if (obj.has("z")) cmd.z = obj.get("z").getAsInt();
+                        if (obj.has("entity")) cmd.entity = obj.get("entity").getAsString();
+                        if (obj.has("effect")) cmd.effect = obj.get("effect").getAsString();
+                        if (obj.has("message")) cmd.message = obj.get("message").getAsString();
+                        if (obj.has("seconds")) cmd.seconds = obj.get("seconds").getAsInt();
+                        if (obj.has("block")) cmd.block = obj.get("block").getAsString();
+                        if (obj.has("mode")) cmd.mode = obj.get("mode").getAsString();
+                        if (obj.has("dimension")) cmd.dimension = obj.get("dimension").getAsString();
+                        if (obj.has("reason")) cmd.reason = obj.get("reason").getAsString();
+                        if (obj.has("duration")) cmd.duration = obj.get("duration").getAsInt();
+                        if (obj.has("level")) cmd.level = obj.get("level").getAsInt();
+                    }
+                    commands.add(cmd);
+                }
+            } catch (Exception e) {
+                LOGGER.error("Failed to parse JSON commands: {}", e.getMessage());
+            }
+        }
+
+        return commands;
+    }
+
+    /**
+     * Execute a command parsed from AI response
+     * Supports both full command strings and structured actions
+     */
+    private void executeCommand(AICommand cmd) {
+        if (server == null) return;
+
+        final String finalCommand;
+        if (cmd.fullCommand != null && !cmd.fullCommand.isEmpty()) {
+            finalCommand = cmd.fullCommand;
+        } else {
+            finalCommand = buildCommandFromParts(cmd);
+        }
+
+        if (finalCommand != null && !finalCommand.isEmpty()) {
+            LOGGER.info("[Execute] {}", finalCommand);
+            server.execute(() -> {
+                try {
+                    // Use server console as command source - no player permission needed
+                    server.getCommands().performPrefixedCommand(
+                            server.createCommandSourceStack(),
+                            finalCommand
+                    );
+                } catch (Exception e) {
+                    LOGGER.error("Command execution failed: {} - {}", finalCommand, e.getMessage());
+                }
+            });
+        }
+    }
+
+    /**
+     * Execute command and return result for history
+     */
+    private String executeCommandWithResult(AICommand cmd) {
+        if (server == null) return null;
+
+        final String finalCommand;
+        if (cmd.fullCommand != null && !cmd.fullCommand.isEmpty()) {
+            finalCommand = cmd.fullCommand;
+        } else {
+            finalCommand = buildCommandFromParts(cmd);
+        }
+
+        if (finalCommand == null || finalCommand.isEmpty()) {
+            return null;
+        }
+
+        LOGGER.info("[Execute] {}", finalCommand);
+        final boolean[] success = {false};
+        final String[] output = {""};
+
+        try {
+            CountDownLatch latch = new CountDownLatch(1);
+            server.execute(() -> {
+                try {
+                    server.getCommands().performPrefixedCommand(
+                            server.createCommandSourceStack(),
+                            finalCommand
+                    );
+                    success[0] = true;
+                    // Extract command name for summary
+                    if (finalCommand.startsWith("/summon")) output[0] = "已召唤实体";
+                    else if (finalCommand.startsWith("/kill")) output[0] = "已击杀实体";
+                    else if (finalCommand.startsWith("/give")) output[0] = "已给予物品";
+                    else if (finalCommand.startsWith("/effect")) output[0] = "已给予效果";
+                    else if (finalCommand.startsWith("/tp") || finalCommand.startsWith("/teleport")) output[0] = "已传送";
+                    else if (finalCommand.startsWith("/tellraw")) output[0] = "已发送消息";
+                    else output[0] = "命令已执行";
+                } catch (Exception e) {
+                    success[0] = false;
+                    output[0] = "失败: " + e.getMessage();
+                } finally {
+                    latch.countDown();
+                }
+            });
+            latch.await(3, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            return "执行失败: " + e.getMessage();
+        }
+
+        return success[0] ? output[0] : ("失败: " + output[0]);
+    }
+
+    /**
+     * Build Minecraft command from structured parameters
+     */
+    private String buildCommandFromParts(AICommand cmd) {
+        if (cmd.action == null) return null;
+
+        return switch (cmd.action) {
+            // Give items
+            case "give" -> cmd.player != null && cmd.item != null
+                    ? String.format("/give %s %s %d", cmd.player, cmd.item, cmd.count > 0 ? cmd.count : 1)
+                    : null;
+
+            // Teleportation
+            case "tp", "teleport" -> {
+                if (cmd.player != null && cmd.x != Integer.MIN_VALUE && cmd.y != Integer.MIN_VALUE && cmd.z != Integer.MIN_VALUE) {
+                    yield String.format("/tp %s %d %d %d", cmd.player, cmd.x, cmd.y, cmd.z);
+                } else if (cmd.player != null && cmd.entity != null) {
+                    yield String.format("/tp %s %s", cmd.player, cmd.entity);
+                }
+                yield null;
+            }
+
+            // Summon entities
+            case "summon" -> cmd.entity != null
+                    ? String.format("/summon minecraft:%s %d %d %d", cmd.entity,
+                            cmd.x != Integer.MIN_VALUE ? cmd.x : 0,
+                            cmd.y != Integer.MIN_VALUE ? cmd.y : 64,
+                            cmd.z != Integer.MIN_VALUE ? cmd.z : 0)
+                    : null;
+
+            // Effects
+            case "effect" -> cmd.player != null && cmd.effect != null
+                    ? String.format("/effect %s %s %d %d",
+                            cmd.player, cmd.effect,
+                            cmd.seconds > 0 ? cmd.seconds : 30,
+                            cmd.level > 0 ? cmd.level - 1 : 0) // Level is 0-indexed in MC
+                    : null;
+
+            case "effect_clear" -> cmd.player != null
+                    ? String.format("/effect clear %s", cmd.player)
+                    : null;
+
+            // Tell/talk
+            case "tell", "msg", "w" -> cmd.player != null && cmd.message != null
+                    ? String.format("/tell %s %s", cmd.player, cmd.message)
+                    : null;
+
+            // Say/broadcast
+            case "say" -> cmd.message != null
+                    ? String.format("/say %s", cmd.message)
+                    : null;
+
+            case "broadcast" -> cmd.message != null
+                    ? String.format("/tellraw @a {\"text\":\"%s\",\"color\":\"gold\"}", cmd.message)
+                    : null;
+
+            // Title
+            case "title" -> cmd.player != null && cmd.message != null
+                    ? String.format("/title %s title {\"text\":\"%s\"}", cmd.player, cmd.message)
+                    : null;
+
+            case "subtitle" -> cmd.player != null && cmd.message != null
+                    ? String.format("/title %s subtitle {\"text\":\"%s\"}", cmd.player, cmd.message)
+                    : null;
+
+            case "actionbar" -> cmd.player != null && cmd.message != null
+                    ? String.format("/title %s actionbar {\"text\":\"%s\"}", cmd.player, cmd.message)
+                    : null;
+
+            // Block manipulation
+            case "setblock" -> cmd.x != Integer.MIN_VALUE && cmd.y != Integer.MIN_VALUE && cmd.z != Integer.MIN_VALUE && cmd.block != null
+                    ? String.format("/setblock %d %d %d %s", cmd.x, cmd.y, cmd.z, cmd.block)
+                    : null;
+
+            case "fill" -> cmd.x != Integer.MIN_VALUE && cmd.y != Integer.MIN_VALUE && cmd.z != Integer.MIN_VALUE
+                    && cmd.block != null
+                    ? String.format("/fill %d %d %d %d %d %d %s",
+                            cmd.x, cmd.y, cmd.z, cmd.x + (cmd.count > 0 ? cmd.count - 1 : 0),
+                            cmd.y, cmd.z + (cmd.level > 0 ? cmd.level - 1 : 0), cmd.block)
+                    : null;
+
+            // Game mode
+            case "gamemode", "gm" -> cmd.player != null && cmd.mode != null
+                    ? String.format("/gamemode %s %s", cmd.mode, cmd.player)
+                    : cmd.mode != null
+                            ? String.format("/gamemode %s", cmd.mode)
+                            : null;
+
+            // Experience
+            case "xp", "experience" -> cmd.player != null && cmd.level != 0
+                    ? String.format("/xp %d %s", Math.abs(cmd.level), cmd.player)
+                    : cmd.level != 0
+                            ? String.format("/xp %d", Math.abs(cmd.level))
+                            : null;
+
+            case "xpf" -> cmd.player != null && cmd.level != 0
+                    ? String.format("/xp %dL %s", Math.abs(cmd.level), cmd.player)
+                    : cmd.level != 0
+                            ? String.format("/xp %dL", Math.abs(cmd.level))
+                            : null;
+
+            // Weather
+            case "weather" -> cmd.mode != null
+                    ? String.format("/weather %s %d", cmd.mode, cmd.duration > 0 ? cmd.duration : 300)
+                    : null;
+
+            // Time
+            case "time" -> cmd.mode != null
+                    ? String.format("/time set %s", cmd.mode)
+                    : null;
+
+            case "time_add" -> cmd.seconds > 0
+                    ? String.format("/time add %d", cmd.seconds)
+                    : null;
+
+            // Difficulty
+            case "difficulty" -> cmd.mode != null
+                    ? String.format("/difficulty %s", cmd.mode)
+                    : null;
+
+            // Kill
+            case "kill" -> cmd.player != null
+                    ? String.format("/kill %s", cmd.player)
+                    : "/kill @e[type=!player]";
+
+            // Kick
+            case "kick" -> cmd.player != null
+                    ? String.format("/kick %s %s", cmd.player, cmd.reason != null ? cmd.reason : "Bye")
+                    : null;
+
+            // Enchant
+            case "enchant" -> cmd.player != null && cmd.effect != null
+                    ? String.format("/enchant %s %s %d", cmd.player, cmd.effect, cmd.level > 0 ? cmd.level : 1)
+                    : null;
+
+            // Clear inventory
+            case "clear" -> cmd.player != null
+                    ? String.format("/clear %s", cmd.player)
+                    : "/clear @a";
+
+            // Spawnpoint
+            case "spawnpoint" -> cmd.player != null
+                    ? String.format("/spawnpoint %s %d %d %d", cmd.player,
+                            cmd.x != Integer.MIN_VALUE ? cmd.x : 0,
+                            cmd.y != Integer.MIN_VALUE ? cmd.y : 64,
+                            cmd.z != Integer.MIN_VALUE ? cmd.z : 0)
+                    : null;
+
+            // Worldborder
+            case "worldborder" -> cmd.seconds > 0
+                    ? String.format("/worldborder warning time %d", cmd.seconds)
+                    : cmd.x != Integer.MIN_VALUE
+                            ? String.format("/worldborder set %d", cmd.x)
+                            : null;
+
+            // Scoreboard
+            case "scoreboard_set" -> cmd.player != null && cmd.effect != null && cmd.level != Integer.MIN_VALUE
+                    ? String.format("/scoreboard players set %s %s %d", cmd.player, cmd.effect, cmd.level)
+                    : null;
+
+            // Team
+            case "team_add" -> cmd.mode != null
+                    ? String.format("/team add %s", cmd.mode)
+                    : null;
+
+            case "team_join" -> cmd.player != null && cmd.effect != null
+                    ? String.format("/team join %s %s", cmd.effect, cmd.player)
+                    : null;
+
+            case "team_msg" -> cmd.message != null
+                    ? String.format("/teammsg %s", cmd.message)
+                    : null;
+
+            // Bossbar
+            case "bossbar_add" -> cmd.player != null && cmd.message != null
+                    ? String.format("/bossbar add %s {\"text\":\"%s\"}", cmd.player, cmd.message)
+                    : null;
+
+            case "bossbar_set" -> cmd.effect != null && cmd.mode != null
+                    ? String.format("/bossbar set %s %s %s", cmd.effect, cmd.mode, cmd.player != null ? cmd.player : "")
+                    : null;
+
+            // Particle
+            case "particle" -> cmd.entity != null && cmd.x != Integer.MIN_VALUE && cmd.y != Integer.MIN_VALUE && cmd.z != Integer.MIN_VALUE
+                    ? String.format("/particle minecraft:%s %d %d %d 0 0 0 0 1", cmd.entity, cmd.x, cmd.y, cmd.z)
+                    : null;
+
+            // Playsound
+            case "playsound" -> cmd.entity != null && cmd.player != null
+                    ? String.format("/playsound minecraft:%s master %s", cmd.entity, cmd.player)
+                    : null;
+
+            // Advancements
+            case "advancement_grant" -> cmd.player != null && cmd.effect != null
+                    ? String.format("/advancement grant %s only %s", cmd.player, cmd.effect)
+                    : null;
+
+            // Tag
+            case "tag_add" -> cmd.player != null && cmd.entity != null
+                    ? String.format("/tag %s add %s", cmd.player, cmd.entity)
+                    : null;
+
+            case "tag_remove" -> cmd.player != null && cmd.entity != null
+                    ? String.format("/tag %s remove %s", cmd.player, cmd.entity)
+                    : null;
+
+            // Default - try generic action mapping
+            default -> null;
+        };
+    }
+
+    public void resetHistory() {
+        Queue<ChatMessage> history = getCurrentHistory();
+        history.clear();
+        LOGGER.info("HermesGod conversation history cleared for mode: {}", ModConfig.currentMode);
+    }
+
+    // Inner classes
+    public static class ChatMessage {
+        public String role;      // "player" or "hermes"
+        public String player;
+        public String content;
+        public long timestamp;
+
+        public ChatMessage(String role, String player, String content) {
+            this.role = role;
+            this.player = player;
+            this.content = content;
+            this.timestamp = System.currentTimeMillis();
+        }
+    }
+
+    /**
+     * AI Command - supports both full command string and structured parameters
+     */
+    public static class AICommand {
+        // Full command string (preferred format)
+        public String fullCommand;
+
+        // Structured parameters
+        public String action;
+        public String player;
+        public String item;
+        public int count = 0;
+        public int x = Integer.MIN_VALUE;
+        public int y = Integer.MIN_VALUE;
+        public int z = Integer.MIN_VALUE;
+        public String entity;
+        public String effect;
+        public String message;
+        public int seconds = 0;
+        public String block;
+        public String mode;
+        public String dimension;
+        public String reason;
+        public int duration = 0;
+        public int level = 0;
+    }
+}
